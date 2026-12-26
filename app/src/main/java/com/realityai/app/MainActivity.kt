@@ -18,6 +18,7 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
 import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import java.util.concurrent.Executors
 
@@ -25,8 +26,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var status: TextView
     private lateinit var scanButton: Button
+    private lateinit var switchCameraButton: Button
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private var scanning = false
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var detector: ObjectDetector? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -63,7 +68,12 @@ class MainActivity : AppCompatActivity() {
             text = "Camera is off. Tap Scan when you're ready."
             textSize = 15f
             setTextColor(Color.WHITE)
-            setPadding(4, 16, 4, 16)
+            setPadding(4, 16, 4, 12)
+        }
+        switchCameraButton = Button(this).apply {
+            text = "SWITCH TO FRONT CAMERA"
+            visibility = android.view.View.GONE
+            setOnClickListener { switchCamera() }
         }
         scanButton = Button(this).apply {
             text = "START SCAN"
@@ -73,9 +83,11 @@ class MainActivity : AppCompatActivity() {
                 else permissionLauncher.launch(Manifest.permission.CAMERA)
             }
         }
+
         root.addView(heading)
         root.addView(subtitle)
-        root.addView(previewView, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 20; bottomMargin = 10 })
+        root.addView(previewView, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 20; bottomMargin = 8 })
+        root.addView(switchCameraButton)
         root.addView(status)
         root.addView(scanButton)
         setContentView(root)
@@ -84,62 +96,122 @@ class MainActivity : AppCompatActivity() {
     private fun startScanner() {
         if (scanning) return
         scanning = true
+        lensFacing = CameraSelector.LENS_FACING_BACK
         scanButton.text = "STOP SCAN"
-        status.text = "Starting camera…"
+        switchCameraButton.visibility = android.view.View.VISIBLE
+        updateSwitchButton()
+        status.text = "Starting main camera…"
+
+        val options = ObjectDetectorOptions.Builder()
+            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+            .enableClassification()
+            .build()
+        detector?.close()
+        detector = ObjectDetection.getClient(options)
+
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
-            val provider = providerFuture.get()
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            val options = ObjectDetectorOptions.Builder()
-                .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
-                .enableClassification()
-                .build()
-            val detector = ObjectDetection.getClient(options)
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-            analysis.setAnalyzer(cameraExecutor) { proxy ->
-                val mediaImage = proxy.image
-                if (mediaImage == null) { proxy.close(); return@setAnalyzer }
-                val image = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
-                detector.process(image)
-                    .addOnSuccessListener { objects ->
-                        val summary = if (objects.isEmpty()) "Scanning… no objects detected yet." else
-                            objects.take(5).mapIndexed { index, obj ->
-                                val label = obj.labels.firstOrNull()?.text ?: "Object"
-                                "${index + 1}. $label"
-                            }.joinToString("\n")
-                        runOnUiThread { if (scanning) status.text = summary }
-                    }
-                    .addOnFailureListener { error ->
-                        runOnUiThread { if (scanning) status.text = "Detection issue: ${error.localizedMessage ?: "try again"}" }
-                    }
-                    .addOnCompleteListener { proxy.close() }
-            }
-            try {
-                provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-                status.text = "Live scan active. Point the camera at an object."
-            } catch (e: Exception) {
-                scanning = false
-                scanButton.text = "START SCAN"
-                status.text = "Could not start camera: ${e.localizedMessage}"
-            }
+            if (!scanning || isFinishing || isDestroyed) return@addListener
+            cameraProvider = providerFuture.get()
+            bindSelectedCamera()
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun bindSelectedCamera() {
+        val provider = cameraProvider ?: return
+        if (!scanning) return
+
+        val selector = CameraSelector.Builder()
+            .requireLensFacing(lensFacing)
+            .build()
+
+        if (!provider.hasCamera(selector)) {
+            status.text = if (lensFacing == CameraSelector.LENS_FACING_FRONT)
+                "Front camera is not available on this device."
+            else "Main camera is not available on this device."
+            return
+        }
+
+        val preview = Preview.Builder().build().also {
+            it.setSurfaceProvider(previewView.surfaceProvider)
+        }
+        val analysis = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+
+        analysis.setAnalyzer(cameraExecutor) { proxy ->
+            val mediaImage = proxy.image
+            if (mediaImage == null) {
+                proxy.close()
+                return@setAnalyzer
+            }
+            val activeDetector = detector
+            if (activeDetector == null || !scanning) {
+                proxy.close()
+                return@setAnalyzer
+            }
+            val image = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
+            activeDetector.process(image)
+                .addOnSuccessListener { objects ->
+                    val summary = if (objects.isEmpty()) "Live scanning… no objects detected yet." else
+                        objects.take(5).mapIndexed { index, obj ->
+                            val label = obj.labels.firstOrNull()?.text ?: "Object"
+                            "${index + 1}. $label"
+                        }.joinToString("\n")
+                    runOnUiThread { if (scanning) status.text = summary }
+                }
+                .addOnFailureListener { error ->
+                    runOnUiThread {
+                        if (scanning) status.text = "Detection issue: ${error.localizedMessage ?: "try again"}"
+                    }
+                }
+                .addOnCompleteListener { proxy.close() }
+        }
+
+        try {
+            provider.unbindAll()
+            provider.bindToLifecycle(this, selector, preview, analysis)
+            updateSwitchButton()
+            status.text = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+                "Main camera active. Live scan is running."
+            else "Front camera active. Live scan is running."
+        } catch (e: Exception) {
+            status.text = "Could not switch camera: ${e.localizedMessage ?: "please try again"}"
+        }
+    }
+
+    private fun switchCamera() {
+        if (!scanning) return
+        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+            CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        status.text = "Switching camera…"
+        bindSelectedCamera()
+    }
+
+    private fun updateSwitchButton() {
+        switchCameraButton.text = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+            "SWITCH TO FRONT CAMERA" else "SWITCH TO MAIN CAMERA"
     }
 
     private fun stopScanner() {
         scanning = false
-        ProcessCameraProvider.getInstance(this).addListener({
-            ProcessCameraProvider.getInstance(this).get().unbindAll()
-        }, ContextCompat.getMainExecutor(this))
+        cameraProvider?.unbindAll()
+        detector?.close()
+        detector = null
         scanButton.text = "START SCAN"
+        switchCameraButton.visibility = android.view.View.GONE
         status.text = "Scan stopped. Camera is off."
-        previewView.bitmap?.recycle()
+    }
+
+    override fun onPause() {
+        if (scanning) stopScanner()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        cameraProvider?.unbindAll()
+        detector?.close()
         cameraExecutor.shutdown()
+        super.onDestroy()
     }
 }
