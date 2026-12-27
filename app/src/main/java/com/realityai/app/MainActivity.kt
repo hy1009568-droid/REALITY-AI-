@@ -168,19 +168,19 @@ class MainActivity : AppCompatActivity() {
                 val summary = buildString {
                     append("Objects detected: ${objects.size}")
                     if (objects.isNotEmpty()) {
-                        append("\\n\\nTracked objects:")
+                        append("\n\nTracked objects:")
                         objects.take(6).forEachIndexed { index, obj ->
                             val category = obj.labels.firstOrNull()?.text ?: "Unclassified object"
-                            append("\\n${index + 1}. $category")
+                            append("\n${index + 1}. $category")
                         }
                     }
                     if (labels.isNotEmpty()) {
-                        append("\\n\\nRecognized in camera view:")
+                        append("\n\nRecognized in camera view:")
                         labels.sortedByDescending { it.confidence }.take(6).forEach { label ->
-                            append("\\n• ${label.text} — ${(label.confidence * 100).toInt()}%")
+                            append("\n• ${label.text} — ${(label.confidence * 100).toInt()}%")
                         }
                     }
-                    if (objects.isEmpty() && labels.isEmpty()) append("\\nPoint the camera at an object in good light.")
+                    if (objects.isEmpty() && labels.isEmpty()) append("\nPoint the camera at an object in good light.")
                 }
                 runOnUiThread { if (scanning) status.text = summary }
                 proxy.close()
