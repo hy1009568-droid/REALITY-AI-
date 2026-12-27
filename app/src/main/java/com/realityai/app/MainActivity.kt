@@ -20,6 +20,10 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.ObjectDetection
 import com.google.mlkit.vision.objects.ObjectDetector
 import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.ImageLabeler
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.android.gms.tasks.Tasks
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -32,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var cameraProvider: ProcessCameraProvider? = null
     private var detector: ObjectDetector? = null
+    private var labeler: ImageLabeler? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -63,6 +68,7 @@ class MainActivity : AppCompatActivity() {
         }
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
         }
         status = TextView(this).apply {
             text = "Camera is off. Tap Scan when you're ready."
@@ -104,10 +110,13 @@ class MainActivity : AppCompatActivity() {
 
         val options = ObjectDetectorOptions.Builder()
             .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+            .enableMultipleObjects()
             .enableClassification()
             .build()
         detector?.close()
+        labeler?.close()
         detector = ObjectDetection.getClient(options)
+        labeler = ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.55f).build())
 
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
@@ -121,9 +130,8 @@ class MainActivity : AppCompatActivity() {
         val provider = cameraProvider ?: return
         if (!scanning) return
 
-        val selector = CameraSelector.Builder()
-            .requireLensFacing(lensFacing)
-            .build()
+        val selector = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+            CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
 
         if (!provider.hasCamera(selector)) {
             status.text = if (lensFacing == CameraSelector.LENS_FACING_FRONT)
@@ -146,26 +154,37 @@ class MainActivity : AppCompatActivity() {
                 return@setAnalyzer
             }
             val activeDetector = detector
-            if (activeDetector == null || !scanning) {
+            val activeLabeler = labeler
+            if (activeDetector == null || activeLabeler == null || !scanning) {
                 proxy.close()
                 return@setAnalyzer
             }
             val image = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
-            activeDetector.process(image)
-                .addOnSuccessListener { objects ->
-                    val summary = if (objects.isEmpty()) "Live scanning… no objects detected yet." else
-                        objects.take(5).mapIndexed { index, obj ->
-                            val label = obj.labels.firstOrNull()?.text ?: "Object"
-                            "${index + 1}. $label"
-                        }.joinToString("\n")
-                    runOnUiThread { if (scanning) status.text = summary }
-                }
-                .addOnFailureListener { error ->
-                    runOnUiThread {
-                        if (scanning) status.text = "Detection issue: ${error.localizedMessage ?: "try again"}"
+            val objectTask = activeDetector.process(image)
+            val labelTask = activeLabeler.process(image)
+            Tasks.whenAllComplete(objectTask, labelTask).addOnCompleteListener {
+                val objects = if (objectTask.isSuccessful) objectTask.result ?: emptyList() else emptyList()
+                val labels = if (labelTask.isSuccessful) labelTask.result ?: emptyList() else emptyList()
+                val summary = buildString {
+                    append("Objects detected: ${objects.size}")
+                    if (objects.isNotEmpty()) {
+                        append("\\n\\nTracked objects:")
+                        objects.take(6).forEachIndexed { index, obj ->
+                            val category = obj.labels.firstOrNull()?.text ?: "Unclassified object"
+                            append("\\n${index + 1}. $category")
+                        }
                     }
+                    if (labels.isNotEmpty()) {
+                        append("\\n\\nRecognized in camera view:")
+                        labels.sortedByDescending { it.confidence }.take(6).forEach { label ->
+                            append("\\n• ${label.text} — ${(label.confidence * 100).toInt()}%")
+                        }
+                    }
+                    if (objects.isEmpty() && labels.isEmpty()) append("\\nPoint the camera at an object in good light.")
                 }
-                .addOnCompleteListener { proxy.close() }
+                runOnUiThread { if (scanning) status.text = summary }
+                proxy.close()
+            }
         }
 
         try {
@@ -198,6 +217,8 @@ class MainActivity : AppCompatActivity() {
         cameraProvider?.unbindAll()
         detector?.close()
         detector = null
+        labeler?.close()
+        labeler = null
         scanButton.text = "START SCAN"
         switchCameraButton.visibility = android.view.View.GONE
         status.text = "Scan stopped. Camera is off."
@@ -211,6 +232,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         cameraProvider?.unbindAll()
         detector?.close()
+        labeler?.close()
         cameraExecutor.shutdown()
         super.onDestroy()
     }
